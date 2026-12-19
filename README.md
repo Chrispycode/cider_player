@@ -23,9 +23,13 @@ This integration supports config flow, which means you can configure it entirely
 
 ### Required Information
 
-- Cider player's IP address
+- Cider player's IP address or local hostname (e.g. `192.168.1.100` or `cider.local`)
 - Port number (if different from default)
 - Cider API Token (If enabled)
+
+### Multiple Hosts / Fallback
+
+You can enter multiple hosts separated by commas (e.g. `192.168.1.100, 192.168.2.100`). This is useful when the machine running Cider has several addresses (e.g. both a WiFi and a LAN IP): the integration tries the last working host first and automatically falls back to the next one if it becomes unreachable.
 
 ## Requirements
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import asyncio
 import aiohttp
 
 from homeassistant.components.media_player import (
@@ -23,6 +24,7 @@ from .const import (
     CONF_APP_TOKEN,
     CONF_USE_SSL,
     CONF_PORT,
+    CONF_HOSTS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,12 +37,12 @@ async def async_setup_entry(
 ) -> None:
     """Set up the Cider Media Player platform."""
     session = async_get_clientsession(hass)
-    host = entry.data[CONF_HOST]
+    hosts = entry.data.get(CONF_HOSTS) or [entry.data[CONF_HOST]]
     app_token = entry.data[CONF_APP_TOKEN]
     port = entry.data.get(CONF_PORT, DEFAULT_PORT)
     use_ssl = entry.data.get(CONF_USE_SSL, False)
     name = entry.data.get(CONF_NAME, DEFAULT_NAME)
-    async_add_entities([CiderMediaPlayer(session, host, port, app_token, use_ssl, name)], True)
+    async_add_entities([CiderMediaPlayer(session, hosts, port, app_token, use_ssl, name)], True)
 
 class CiderMediaPlayer(MediaPlayerEntity):
     """Representation of a Cider Media Player."""
@@ -61,15 +63,15 @@ class CiderMediaPlayer(MediaPlayerEntity):
             return "mdi:speaker-off"
         return "mdi:speaker-off"
 
-    def __init__(self, session: aiohttp.ClientSession, host: str, port: str, app_token: str, use_ssl: bool = False, name: str = DEFAULT_NAME) -> None:
+    def __init__(self, session: aiohttp.ClientSession, hosts: list[str], port: str, app_token: str, use_ssl: bool = False, name: str = DEFAULT_NAME) -> None:
         """Initialize the media player."""
         self._session = session
-        self._host = host
+        self._hosts = list(hosts)
+        self._active_host = self._hosts[0]
         self._port = port
         self._app_token = app_token
         self._headers = {"apptoken": app_token}
-        protocol = "https" if use_ssl else "http"
-        self._base_url = f"{protocol}://{host}:{port}/api/v1/playback"
+        self._protocol = "https" if use_ssl else "http"
         self._attr_unique_id = f"{DOMAIN}_{name}"
         self._attr_name = name
         self._attr_supported_features = (
@@ -90,21 +92,36 @@ class CiderMediaPlayer(MediaPlayerEntity):
         )
 
     async def _async_api_call(self, method: str, endpoint: str, data: dict | None = None) -> tuple[bool, dict]:
-        """Make an API call and handle errors."""
-        try:
-            kwargs = {"headers": self._headers}
-            if method == "post" and data is not None:
-                kwargs["json"] = data
+        """Make an API call, falling back to the other configured hosts if needed."""
+        if self._active_host not in self._hosts:
+            self._active_host = self._hosts[0]
 
-            async with getattr(self._session, method)(f"{self._base_url}/{endpoint}", **kwargs) as response:
-                if response.status == 200:
-                    return True, await response.json() if method == "get" else {}
-                _LOGGER.debug("API call failed with status %s: %s", response.status, await response.text())
-                return False, {}
-        except aiohttp.ClientError as error:
-            _LOGGER.debug("Failed to call %s: %s", endpoint, error)
-            self._attr_state = MediaPlayerState.OFF
-            return False, {}
+        # Try the last known working host first, then the rest
+        hosts = [self._active_host] + [host for host in self._hosts if host != self._active_host]
+
+        for host in hosts:
+            url = f"{self._protocol}://{host}:{self._port}/api/v1/playback/{endpoint}"
+            try:
+                kwargs: dict = {
+                    "headers": self._headers,
+                    "timeout": aiohttp.ClientTimeout(total=5),
+                }
+                if method == "post" and data is not None:
+                    kwargs["json"] = data
+
+                async with getattr(self._session, method)(url, **kwargs) as response:
+                    if response.status == 200:
+                        self._active_host = host
+                        return True, await response.json() if method == "get" else {}
+                    _LOGGER.debug("API call to %s failed with status %s: %s", host, response.status, await response.text())
+                    # Server reachable but returned an error, no point trying other hosts
+                    return False, {}
+            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+                _LOGGER.debug("Failed to call %s via %s: %s", endpoint, host, error)
+                continue
+
+        self._attr_state = MediaPlayerState.OFF
+        return False, {}
 
     async def async_update(self) -> None:
         """Fetch latest state."""

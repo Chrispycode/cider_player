@@ -5,13 +5,13 @@
                 "title": "Connect to Cider RPC Server",
                 "description": "Set up your Cider Media Player. The server must be running and accessible.",
                 "data": {
-                    "host": "IP Address (e.g. 192.168.1.100)",
+                    "host": "IP address or hostname (e.g. 192.168.1.100 or cider.local). Separate multiple hosts with commas for automatic fallback",
                     "name": "Name"
                 }
             }
         },
         "error": {
-            "cannot_connect": "Failed to connect. Please verify the IP address and that the server is running.",
+            "cannot_connect": "Failed to connect. Please verify the host(s) and that the server is running.",
             "already_configured": "This Cider RPC server is already configured",
             "unknown": "Unexpected error occurred"
         },
