@@ -1,33 +1,35 @@
-from __future__ import annotations
+"""Home Assistant media player for Cider."""
 
-import logging
-import asyncio
-import aiohttp
+from datetime import UTC, datetime
 
 from homeassistant.components.media_player import (
+    BrowseMedia,
     MediaPlayerDeviceClass,
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
     MediaPlayerState,
+    RepeatMode,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.const import CONF_HOST, CONF_NAME
-from datetime import datetime, timezone, timedelta
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api import CiderClient, CiderError
 from .const import (
-    DOMAIN,
-    DEFAULT_PORT,
-    DEFAULT_NAME,
     CONF_APP_TOKEN,
-    CONF_USE_SSL,
-    CONF_PORT,
     CONF_HOSTS,
+    CONF_PORT,
+    CONF_USE_SSL,
+    DEFAULT_NAME,
+    DEFAULT_PORT,
+    DOMAIN,
 )
+from .library import browse, playback_request
 
-_LOGGER = logging.getLogger(__name__)
+REPEAT_MODES = {"none": RepeatMode.OFF, "one": RepeatMode.ONE, "all": RepeatMode.ALL}
 
 
 async def async_setup_entry(
@@ -36,152 +38,174 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the Cider Media Player platform."""
-    session = async_get_clientsession(hass)
-    hosts = entry.data.get(CONF_HOSTS) or [entry.data[CONF_HOST]]
-    app_token = entry.data[CONF_APP_TOKEN]
-    port = entry.data.get(CONF_PORT, DEFAULT_PORT)
-    use_ssl = entry.data.get(CONF_USE_SSL, False)
+    client = CiderClient(
+        async_get_clientsession(hass),
+        entry.data.get(CONF_HOSTS) or [entry.data[CONF_HOST]],
+        entry.data.get(CONF_PORT, DEFAULT_PORT),
+        entry.data[CONF_APP_TOKEN],
+        entry.data.get(CONF_USE_SSL, False),
+    )
     name = entry.data.get(CONF_NAME, DEFAULT_NAME)
-    async_add_entities([CiderMediaPlayer(session, hosts, port, app_token, use_ssl, name)], True)
+    async_add_entities([CiderMediaPlayer(client, name)], True)
+
 
 class CiderMediaPlayer(MediaPlayerEntity):
     """Representation of a Cider Media Player."""
 
     _attr_has_entity_name = True
     _attr_device_class = MediaPlayerDeviceClass.SPEAKER
-    _attr_should_poll = True  # Add this line
+    _attr_should_poll = True
     _attr_media_content_type = "music"
+    _base_features = (
+        MediaPlayerEntityFeature.PLAY
+        | MediaPlayerEntityFeature.PAUSE
+        | MediaPlayerEntityFeature.STOP
+        | MediaPlayerEntityFeature.VOLUME_SET
+        | MediaPlayerEntityFeature.NEXT_TRACK
+        | MediaPlayerEntityFeature.PREVIOUS_TRACK
+        | MediaPlayerEntityFeature.SEEK
+        | MediaPlayerEntityFeature.VOLUME_MUTE
+    )
 
-    @property
-    def icon(self) -> str | None:
-        """Return the icon to use in the frontend."""
-        if self.state == MediaPlayerState.PLAYING:
-            return "mdi:speaker-pause"
-        elif self.state == MediaPlayerState.PAUSED:
-            return "mdi:speaker-play"
-        elif self.state == MediaPlayerState.IDLE:
-            return "mdi:speaker-off"
-        return "mdi:speaker-off"
+    _v2_features = (
+        MediaPlayerEntityFeature.BROWSE_MEDIA
+        | MediaPlayerEntityFeature.PLAY_MEDIA
+        | MediaPlayerEntityFeature.SHUFFLE_SET
+        | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    _attr_supported_features = _base_features
 
-    def __init__(self, session: aiohttp.ClientSession, hosts: list[str], port: str, app_token: str, use_ssl: bool = False, name: str = DEFAULT_NAME) -> None:
-        """Initialize the media player."""
-        self._session = session
-        self._hosts = list(hosts)
-        self._active_host = self._hosts[0]
-        self._port = port
-        self._app_token = app_token
-        self._headers = {"apptoken": app_token}
-        self._protocol = "https" if use_ssl else "http"
+    def __init__(self, client: CiderClient, name: str) -> None:
+        self._client = client
         self._attr_unique_id = f"{DOMAIN}_{name}"
         self._attr_name = name
-        self._attr_supported_features = (
-            MediaPlayerEntityFeature.PLAY
-            | MediaPlayerEntityFeature.PAUSE
-            | MediaPlayerEntityFeature.STOP
-            | MediaPlayerEntityFeature.VOLUME_SET
-            | MediaPlayerEntityFeature.NEXT_TRACK
-            | MediaPlayerEntityFeature.PREVIOUS_TRACK
-            | MediaPlayerEntityFeature.SEEK
-            | MediaPlayerEntityFeature.VOLUME_MUTE
-            # | MediaPlayerEntityFeature.SELECT_SOURCE
-            # | MediaPlayerEntityFeature.BROWSE_MEDIA
-            # | MediaPlayerEntityFeature.PLAY_MEDIA
-            # | MediaPlayerEntityFeature.SELECT_SOUND_MODE
-            # | MediaPlayerEntityFeature.SHUFFLE_SET
-            # | MediaPlayerEntityFeature.REPEAT_SET
-        )
+        self._restore_volume: float | None = None
 
-    async def _async_api_call(self, method: str, endpoint: str, data: dict | None = None) -> tuple[bool, dict]:
-        """Make an API call, falling back to the other configured hosts if needed."""
-        if self._active_host not in self._hosts:
-            self._active_host = self._hosts[0]
+    @property
+    def icon(self) -> str:
+        if self.state == MediaPlayerState.PLAYING:
+            return "mdi:speaker-pause"
+        if self.state == MediaPlayerState.PAUSED:
+            return "mdi:speaker-play"
+        return "mdi:speaker-off"
 
-        # Try the last known working host first, then the rest
-        hosts = [self._active_host] + [host for host in self._hosts if host != self._active_host]
-
-        for host in hosts:
-            url = f"{self._protocol}://{host}:{self._port}/api/v1/playback/{endpoint}"
-            try:
-                kwargs: dict = {
-                    "headers": self._headers,
-                    "timeout": aiohttp.ClientTimeout(total=5),
-                }
-                if method == "post" and data is not None:
-                    kwargs["json"] = data
-
-                async with getattr(self._session, method)(url, **kwargs) as response:
-                    if response.status == 200:
-                        self._active_host = host
-                        return True, await response.json() if method == "get" else {}
-                    _LOGGER.debug("API call to %s failed with status %s: %s", host, response.status, await response.text())
-                    # Server reachable but returned an error, no point trying other hosts
-                    return False, {}
-            except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-                _LOGGER.debug("Failed to call %s via %s: %s", endpoint, host, error)
-                continue
-
-        self._attr_state = MediaPlayerState.OFF
-        return False, {}
+    def _set_volume(self, level: float | None) -> None:
+        self._attr_volume_level = level
+        self._attr_is_volume_muted = level == 0 if level is not None else None
+        if level:
+            self._restore_volume = level
 
     async def async_update(self) -> None:
         """Fetch latest state."""
-        # Update playing state
-        success, data = await self._async_api_call("get", "is-playing")
-        if success:
-            self._attr_state = (MediaPlayerState.PLAYING if bool(data.get("is_playing")) else MediaPlayerState.PAUSED)
+        try:
+            data = await self._client.snapshot()
+        except CiderError:
+            self._attr_available = False
+            return
 
-        # Update volume
-        success, data = await self._async_api_call("get", "volume")
-        if success:
-            self._attr_volume_level = float(data.get("volume", 0))
+        self._attr_available = True
+        self._attr_supported_features = self._base_features
+        if self._client.supports_v2:
+            self._attr_supported_features |= self._v2_features
+        self._attr_shuffle = data.get("shuffleMode")
+        self._attr_repeat = REPEAT_MODES.get(data.get("repeatMode"))
+        self._attr_state = {
+            "playing": MediaPlayerState.PLAYING,
+            "paused": MediaPlayerState.PAUSED,
+            "stopped": MediaPlayerState.IDLE,
+        }[data["state"]]
+        self._set_volume(data.get("volume"))
+        info = data.get("nowPlaying") or {}
+        self._attr_extra_state_attributes = (
+            {
+                "in_favorites": info.get("inFavorites"),
+                "in_library": info.get("inLibrary"),
+            }
+            if self._client.supports_v2 and info
+            else {}
+        )
+        self._attr_media_title = info.get("name")
+        self._attr_media_artist = info.get("artistName")
+        self._attr_media_album_name = info.get("albumName")
+        self._attr_media_album_artist = (
+            info.get("albumArtistName") or self._attr_media_artist
+        )
+        self._attr_media_image_url = (info.get("artwork") or {}).get("url")
+        timing = data.get("time") or {}
+        self._attr_media_duration = timing.get("duration") if info else None
+        if not self._attr_media_duration and info.get("durationInMillis") is not None:
+            self._attr_media_duration = info["durationInMillis"] / 1000
+        self._attr_media_position = timing.get("currentTime") if info else None
+        self._attr_media_position_updated_at = (
+            datetime.now(UTC) if self._attr_media_position is not None else None
+        )
 
-        # Update current song info
-        success, data = await self._async_api_call("get", "now-playing")
-        if success:
-            info = data.get("info", {})
-            artwork = info.get("artwork", {})
-            self._attr_media_title = info.get("name", "")
-            self._attr_media_artist = info.get("artistName", "")
-            self._attr_media_album_name = info.get("albumName", "")
-            self._attr_media_album_artist = info.get("artistName", "")
-            self._attr_media_image_url = artwork.get("url") if artwork else None
-            self._attr_media_duration = info.get("durationInMillis", 0) / 1000
-            self._attr_media_position = info.get("currentPlaybackTime", 0) / 1000
-            self._attr_media_position_updated_at = datetime.now(timezone.utc) - timedelta(seconds=info.get("currentPlaybackTime", 0))
+    async def _command(self, action: str, **body) -> None:
+        try:
+            await self._client.command(action, **body)
+        except CiderError as err:
+            raise HomeAssistantError(f"Cider {action} failed: {err}") from err
 
+    async def async_browse_media(
+        self, media_content_type=None, media_content_id=None
+    ) -> BrowseMedia:
+        return await browse(self._client, media_content_id)
+
+    async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
+        action, body = playback_request(media_id)
+        await self._command(action, **body)
+
+    async def async_set_shuffle(self, shuffle: bool) -> None:
+        await self._command("shuffle", enabled=shuffle)
+        self._attr_shuffle = shuffle
+
+    async def async_set_repeat(self, repeat: RepeatMode) -> None:
+        await self._command(
+            "repeat", mode="none" if repeat == RepeatMode.OFF else repeat
+        )
+        self._attr_repeat = repeat
+
+    async def async_set_favorite(self, favorite: bool) -> None:
+        """Set or clear the current track's rating without disliking it."""
+        if not self.extra_state_attributes:
+            raise HomeAssistantError(
+                "Favorites require Cider API v2 and a current track"
+            )
+        await self._command("favorite", rating=int(favorite))
+        self._attr_extra_state_attributes = {
+            **self._attr_extra_state_attributes,
+            "in_favorites": favorite,
+        }
 
     async def async_media_play(self) -> None:
-        """send play command."""
-        success, _ = await self._async_api_call("post", "play", data={})
-        if success:
-            self._attr_state = MediaPlayerState.PLAYING
+        await self._command("play")
+        self._attr_state = MediaPlayerState.PLAYING
 
     async def async_media_pause(self) -> None:
-        """send pause command."""
-        success, _ = await self._async_api_call("post", "pause", data={})
-        if success:
-            self._attr_state = MediaPlayerState.PAUSED
+        await self._command("pause")
+        self._attr_state = MediaPlayerState.PAUSED
 
     async def async_media_stop(self) -> None:
-        """send stop command."""
-        success, _ = await self._async_api_call("post", "stop", data={})
-        if success:
-            self._attr_state = MediaPlayerState.IDLE
+        await self._command("stop")
+        self._attr_state = MediaPlayerState.IDLE
 
     async def async_media_next_track(self) -> None:
-        """Send next track command."""
-        await self._async_api_call("post", "next", data={})
+        await self._command("next")
 
     async def async_media_previous_track(self) -> None:
-        """Send previous track command."""
-        await self._async_api_call("post", "previous", data={})
+        await self._command("previous")
 
     async def async_set_volume_level(self, volume: float) -> None:
-        """Set volume level."""
-        success, _ = await self._async_api_call("post", "volume", data={"volume": volume})
-        if success:
-            self._attr_volume_level = volume
+        await self._command("volume", volume=volume)
+        self._set_volume(volume)
+
+    async def async_mute_volume(self, mute: bool) -> None:
+        if mute:
+            await self.async_set_volume_level(0)
+        elif self._restore_volume is not None:
+            await self.async_set_volume_level(self._restore_volume)
+        else:
+            raise HomeAssistantError("Set the volume first; no previous level is known")
 
     async def async_media_seek(self, position: float) -> None:
-        """Seek to position."""
-        await self._async_api_call("post", "seek", data={"position": position})
+        await self._command("seek", position=position)

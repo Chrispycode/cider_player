@@ -1,0 +1,10 @@
+set_favorite:
+  target:
+    entity:
+      domain: media_player
+      integration: cider_player
+  fields:
+    favorite:
+      required: true
+      selector:
+        boolean:

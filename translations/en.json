@@ -1,4 +1,16 @@
 {
+    "services": {
+        "set_favorite": {
+            "name": "Set favorite",
+            "description": "Favorite the current Cider track or clear its rating. Requires API v2 and library permission.",
+            "fields": {
+                "favorite": {
+                    "name": "Favorite",
+                    "description": "Turn on to mark as favorite, off to clear the rating."
+                }
+            }
+        }
+    },
     "config": {
         "step": {
             "user": {
